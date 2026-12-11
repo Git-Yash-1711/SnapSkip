@@ -15,9 +15,16 @@ import android.os.IBinder
 import android.os.SystemClock
 import android.view.KeyEvent
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.sqrt
 
 class SnapService : Service() {
+
+    companion object {
+        @Volatile var listening = false
+        @Volatile var level = 0f
+        @Volatile var snaps = 0
+    }
 
     @Volatile private var running = false
     private var worker: Thread? = null
@@ -58,11 +65,20 @@ class SnapService : Service() {
             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
             maxOf(minBuf, 4096)
         )
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            listening = false
+            running = false
+            stopSelf()
+            return
+        }
+
         val buffer = ShortArray(1024)
         val prefs = getSharedPreferences("snap", MODE_PRIVATE)
         var lastSkip = 0L
+        var noise = 0.01f
 
         recorder.startRecording()
+        listening = true
         while (running) {
             val n = recorder.read(buffer, 0, buffer.size)
             if (n <= 0) continue
@@ -77,17 +93,22 @@ class SnapService : Service() {
             val peakLevel = peak / 32768f
             val rmsLevel = (sqrt(sumSquares / n) / 32768.0).toFloat()
 
-            val threshold = prefs.getFloat("threshold", 0.30f)
+            level = max(peakLevel, level * 0.93f)
+
+            val threshold = prefs.getFloat("threshold", 0.15f)
             val now = SystemClock.elapsedRealtime()
-            val sharp = peakLevel > threshold && peakLevel > rmsLevel * 6
+            val sharp = peakLevel > threshold && peakLevel > noise * 4f
+            noise = max(noise * 0.98f + rmsLevel * 0.02f, 0.005f)
 
             if (sharp && now - lastSkip > 1000) {
                 lastSkip = now
+                snaps = snaps + 1
                 skipToNext()
             }
         }
         recorder.stop()
         recorder.release()
+        listening = false
     }
 
     private fun skipToNext() {
@@ -98,6 +119,7 @@ class SnapService : Service() {
 
     override fun onDestroy() {
         running = false
+        listening = false
         super.onDestroy()
     }
 }
