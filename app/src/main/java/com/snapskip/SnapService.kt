@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.ServiceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -24,8 +25,12 @@ class SnapService : Service() {
         @Volatile var listening = false
         @Volatile var level = 0f
         @Volatile var snaps = 0
+        @Volatile var ignored = 0
+        @Volatile var calibrating = false
+        @Volatile var calibCount = 0
     }
 
+    private val frameSize = 512
     @Volatile private var running = false
     private var worker: Thread? = null
 
@@ -72,38 +77,69 @@ class SnapService : Service() {
             return
         }
 
-        val buffer = ShortArray(1024)
+        val frame = ShortArray(frameSize)
+        val window = ShortArray(frameSize * 3)
         val prefs = getSharedPreferences("snap", MODE_PRIVATE)
-        var lastSkip = 0L
+        val samples = ArrayList<FloatArray>()
         var noise = 0.01f
+        var captured = 0
+        var lastEvent = 0L
+        var lastSkip = 0L
 
         recorder.startRecording()
         listening = true
         while (running) {
-            val n = recorder.read(buffer, 0, buffer.size)
+            val n = recorder.read(frame, 0, frameSize)
             if (n <= 0) continue
 
             var peak = 0
-            var sumSquares = 0.0
+            var sumSq = 0.0
             for (i in 0 until n) {
-                val v = abs(buffer[i].toInt())
+                val v = abs(frame[i].toInt())
                 if (v > peak) peak = v
-                sumSquares += v.toDouble() * v
+                sumSq += v.toDouble() * v
             }
             val peakLevel = peak / 32768f
-            val rmsLevel = (sqrt(sumSquares / n) / 32768.0).toFloat()
-
-            level = max(peakLevel, level * 0.93f)
-
-            val threshold = prefs.getFloat("threshold", 0.15f)
+            val rms = (sqrt(sumSq / n) / 32768.0).toFloat()
+            level = max(peakLevel, level * 0.97f)
             val now = SystemClock.elapsedRealtime()
-            val sharp = peakLevel > threshold && peakLevel > noise * 4f
-            noise = max(noise * 0.98f + rmsLevel * 0.02f, 0.005f)
 
-            if (sharp && now - lastSkip > 1000) {
-                lastSkip = now
-                snaps = snaps + 1
-                skipToNext()
+            if (captured == 0) {
+                val start = max(0.04f, noise * 6f)
+                if (peakLevel > start && now - lastEvent > 600) {
+                    System.arraycopy(frame, 0, window, 0, n)
+                    captured = 1
+                } else {
+                    noise = max(noise * 0.97f + rms * 0.03f, 0.003f)
+                }
+            } else {
+                System.arraycopy(frame, 0, window, captured * frameSize, n)
+                captured++
+                if (captured == 3) {
+                    captured = 0
+                    lastEvent = now
+                    val f = features(window)
+                    if (calibrating) {
+                        if (calibCount == 0 && samples.isNotEmpty()) samples.clear()
+                        samples.add(f)
+                        calibCount = samples.size
+                        if (samples.size >= 6) {
+                            saveTemplate(samples, prefs)
+                            samples.clear()
+                            calibrating = false
+                        }
+                    } else if (prefs.getBoolean("calibrated", false)) {
+                        if (matches(f, prefs)) {
+                            if (now - lastSkip > 1000) {
+                                lastSkip = now
+                                snaps = snaps + 1
+                                skipToNext()
+                            }
+                        } else {
+                            ignored = ignored + 1
+                        }
+                    }
+                }
             }
         }
         recorder.stop()
@@ -111,15 +147,24 @@ class SnapService : Service() {
         listening = false
     }
 
-    private fun skipToNext() {
-        val am = getSystemService(AudioManager::class.java)
-        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_NEXT))
-        am.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_NEXT))
-    }
-
-    override fun onDestroy() {
-        running = false
-        listening = false
-        super.onDestroy()
-    }
-}
+    private fun features(w: ShortArray): FloatArray {
+        var peak = 0
+        var sumSq = 0.0
+        var sumDiff = 0.0
+        var tailSq = 0.0
+        for (i in w.indices) {
+            val v = w[i].toInt()
+            val a = abs(v)
+            if (a > peak) peak = a
+            sumSq += v.toDouble() * v
+            if (i > 0) {
+                val d = v - w[i - 1].toInt()
+                sumDiff += d.toDouble() * d
+            }
+            if (i >= 2 * frameSize) tailSq += v.toDouble() * v
+        }
+        val rms = sqrt(sumSq / w.size)
+        val peakN = peak / 32768f
+        val crest = (peak / (rms + 1.0)).toFloat()
+        val hf = sqrt(sumDiff / (sumSq + 1.0)).toFloat()
+        val tail = (
