@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.SeekBar
@@ -24,8 +25,10 @@ class MainActivity : Activity() {
     private lateinit var toggle: Switch
     private lateinit var status: TextView
     private lateinit var levelBar: ProgressBar
-    private lateinit var snapText: TextView
-    private lateinit var thresholdText: TextView
+    private lateinit var statsText: TextView
+    private lateinit var calibText: TextView
+    private lateinit var calibButton: Button
+    private lateinit var tolText: TextView
     private val handler = Handler(Looper.getMainLooper())
     private var updatingUi = false
 
@@ -38,7 +41,17 @@ class MainActivity : Activity() {
             status.text = if (on) "LISTENING for snaps" else "NOT listening"
             status.setTextColor(if (on) Color.rgb(0, 150, 0) else Color.RED)
             levelBar.progress = (SnapService.level * 100).roundToInt()
-            snapText.text = "Snaps detected: " + SnapService.snaps
+            statsText.text = "Skips: " + SnapService.snaps + "     Ignored sounds: " + SnapService.ignored
+
+            val done = prefs.getBoolean("calibrated", false)
+            calibText.text = if (SnapService.calibrating) {
+                "Snap now! " + SnapService.calibCount + " of 6 recorded"
+            } else if (done) {
+                "Your snap is saved"
+            } else {
+                "Not calibrated: tap Record my snaps"
+            }
+            calibButton.isEnabled = !SnapService.calibrating
             handler.postDelayed(this, 100)
         }
     }
@@ -73,6 +86,7 @@ class MainActivity : Activity() {
                     if (checked) {
                         requestAndStart()
                     } else {
+                        SnapService.calibrating = false
                         stopService(Intent(this@MainActivity, SnapService::class.java))
                     }
                 }
@@ -89,28 +103,43 @@ class MainActivity : Activity() {
             max = 100
         }
 
-        snapText = TextView(this).apply {
+        statsText = TextView(this).apply {
             textSize = 18f
             gravity = Gravity.CENTER
             setPadding(0, 24, 0, 24)
         }
 
-        val saved = prefs.getFloat("threshold", 0.15f)
+        calibText = TextView(this).apply {
+            textSize = 18f
+            gravity = Gravity.CENTER
+            setPadding(0, 16, 0, 16)
+        }
 
-        thresholdText = TextView(this).apply {
+        calibButton = Button(this).apply {
+            text = "Record my snaps"
+            setOnClickListener {
+                SnapService.calibCount = 0
+                SnapService.calibrating = true
+                if (!SnapService.listening) requestAndStart()
+            }
+        }
+
+        val scale = prefs.getFloat("scale", 1.0f)
+
+        tolText = TextView(this).apply {
             gravity = Gravity.CENTER
             setPadding(0, 32, 0, 16)
-            text = "Sensitivity threshold: " + "%.2f".format(saved) + " (left = more sensitive)"
+            text = "Match tolerance: " + "%.2f".format(scale) + " (left = stricter)"
         }
 
         val seek = SeekBar(this).apply {
-            max = 85
-            progress = (saved * 100).roundToInt() - 5
+            max = 100
+            progress = ((scale - 0.5f) / 1.5f * 100).roundToInt()
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar?, value: Int, fromUser: Boolean) {
-                    val t = (value + 5) / 100f
-                    prefs.edit().putFloat("threshold", t).apply()
-                    thresholdText.text = "Sensitivity threshold: " + "%.2f".format(t) + " (left = more sensitive)"
+                    val s = 0.5f + value / 100f * 1.5f
+                    prefs.edit().putFloat("scale", s).apply()
+                    tolText.text = "Match tolerance: " + "%.2f".format(s) + " (left = stricter)"
                 }
                 override fun onStartTrackingTouch(bar: SeekBar?) {}
                 override fun onStopTrackingTouch(bar: SeekBar?) {}
@@ -122,8 +151,10 @@ class MainActivity : Activity() {
         root.addView(toggle)
         root.addView(levelLabel)
         root.addView(levelBar)
-        root.addView(snapText)
-        root.addView(thresholdText)
+        root.addView(statsText)
+        root.addView(calibText)
+        root.addView(calibButton)
+        root.addView(tolText)
         root.addView(seek)
         setContentView(root)
     }
